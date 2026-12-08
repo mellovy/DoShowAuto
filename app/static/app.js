@@ -9,10 +9,24 @@ async function api(path, body) {
   const r = await fetch('/api/' + path, o);
   if (r.status === 401) { location = '/login'; throw new Error('signed out'); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) { const e = new Error(j.error || r.statusText); e.field = j.field; throw e; }
   return j;
 }
 function toast(m, err) { const t = document.createElement('div'); t.className = 'toast' + (err ? ' err' : ''); t.textContent = m; document.body.append(t); setTimeout(() => t.remove(), err ? 6000 : 2500); }
+// report an error: always in the console; inline under the offending field when the server named one
+// (map: server field name -> input id), otherwise as a toast
+function showErr(e, map = {}) {
+  out('ERROR: ' + e.message, 'r');
+  const id = map[e.field];
+  if (id && $('#' + id)) { setMsg(id, e.message, true); $('#' + id).focus(); } else toast(e.message, true);
+}
+// client-side validation failure: inline under the field, mirrored in the console
+function fail(id, m) { out('ERROR: ' + m, 'r'); if ($('#' + id)) { setMsg(id, m, true); $('#' + id).focus(); } else toast(m, true); }
+// clear a red inline error as soon as the user edits that field
+document.addEventListener('input', ev => {
+  const m = ev.target.closest && ev.target.closest('label.f') && ev.target.closest('label.f').querySelector('.msg.bad');
+  if (m) { m.textContent = ''; m.classList.remove('bad'); ev.target.classList.remove('invalid'); }
+});
 const val = id => ($('#' + id) || {}).value || '';
 const field = (label, id, v = '', attrs = '', extra = '', hint = '') => `<label class="f"><span class="hl">${label}${extra}</span><input id="${id}" value="${esc(v)}" ${attrs}>${hint ? `<small class="hint">${hint}</small>` : ''}</label>`;
 const lk = (txt, id) => `<button class="link" data-act="${id}">${txt}</button>`;
@@ -55,7 +69,7 @@ function setMsg(id, text, bad) {
   const input = $('#' + id); if (!input) return;
   const host = input.closest('label.f') || input.parentElement; if (!host) return;
   let m = host.querySelector('.msg'); if (!m) { m = document.createElement('small'); m.className = 'msg'; host.append(m); }
-  m.textContent = text || ''; m.classList.toggle('bad', !!bad && !!text);
+  m.textContent = text || ''; m.classList.toggle('bad', !!bad && !!text); input.classList.toggle('invalid', !!bad && !!text);
 }
 // replay the section entrance animation on navigation (not on every redraw); dropped
 // once it has played so freshly-rendered children don't animate again on a redraw
@@ -95,17 +109,17 @@ function confirmDeploy(label, commands, remove) {
     document.body.append(w); yes.focus();
   });
 }
-async function apply(payload, label) {
+async function apply(payload, label, fields = {}) {
   const remove = payload && payload.action === 'remove';
   let preview;
   try { preview = await api('preview', payload); }
-  catch (e) { out('ERROR: ' + e.message, 'r'); toast(e.message, true); return false; }
+  catch (e) { showErr(e, fields); return false; }
   if (!await confirmDeploy(label, preview.commands, remove)) { out('Deployment cancelled — no changes were sent.', 'r'); return false; }
   try {
     const r = await api('apply', { ...payload, confirm: true, preview_id: preview.preview_id }); cfgOut(r);
     if (r.ok) { toast((label || 'Configuration') + (remove ? '' : ' applied') + (r.backup_id ? ' — backup #' + r.backup_id + ' stored' : '')); return true; }
     toast(r.error, true); return false;
-  } catch (e) { out('ERROR: ' + e.message, 'r'); toast(e.message, true); return false; }
+  } catch (e) { showErr(e, fields); return false; }
 }
 if (term) {
   $('#run').onclick = () => busy($('#run'), runCmd); $('#cmdin').onkeydown = e => { if (e.key === 'Enter') busy($('#run'), runCmd); };
@@ -163,7 +177,7 @@ function pageGeneral() {
   <div><div class="panel"><h3>&#9000; SSH Access</h3>${field('IP Address', 's-ip', d ? d.host : '', 'placeholder="10.128.0.1"')}${field('Auth Secret', 's-sec', '', 'type="password" autocomplete="off"')}<label class="f">Login Method<select id="s-m"><option>Local Database</option></select></label><button class="btn blue wide" id="s-go">&#9000; CONNECT</button>
   <h3 style="margin-top:14px">AI Model Processing</h3><label class="cb"><input type="radio" name="ai" value="local" ${S.me.ai_mode === 'local' ? 'checked' : ''}> Local (Ollama)</label><label class="cb"><input type="radio" name="ai" value="cloud" ${S.me.ai_mode === 'cloud' ? 'checked' : ''}> Cloud API</label></div></div></div>`;
   $('#p-save').onclick = () => busy($('#p-save'), async () => { try { await api('profile', { username: val('p-user'), email: val('p-mail'), password: val('p-pw') }); toast('Profile updated'); } catch (e) { toast(e.message, true); } });
-  $('#b-apply').onclick = () => busy($('#b-apply'), async () => { if (await apply({ kind: 'basic', hostname: val('b-host'), banner: val('b-ban'), enable_secret: $('#b-es').checked, secret: val('b-sec'), encryption: $('#b-enc').checked }, 'Basic configuration')) { $('#b-sec').value = ''; } });
+  $('#b-apply').onclick = () => busy($('#b-apply'), async () => { if (await apply({ kind: 'basic', hostname: val('b-host'), banner: val('b-ban'), enable_secret: $('#b-es').checked, secret: val('b-sec'), encryption: $('#b-enc').checked }, 'Basic configuration', { hostname: 'b-host', banner: 'b-ban', secret: 'b-sec' })) { $('#b-sec').value = ''; } });
   $('#s-go').onclick = () => busy($('#s-go'), async () => { prompt_('ssh connect ' + val('s-ip')); try { const r = await api('connect', { ip: val('s-ip'), secret: val('s-sec') }); out('Connection established to ' + r.hostname, 'g'); location.reload(); } catch (e) { out(e.message, 'r'); toast(e.message, true); } });
   $$('input[name=ai]').forEach(r => r.onchange = () => busy(r, () => api('settings', { ai_mode: r.value }).then(() => toast('AI model: ' + r.value)).catch(e => toast(e.message, true))));
   defaultCmd = 'show running-config'; if (d) runCmd('show running-config');
@@ -199,7 +213,7 @@ async function vInterfaces() {
     wire({ refresh: load, reset: async () => done(await apply({ kind: 'interface', iface: cur, action: 'remove' }, 'Reset interface ' + cur), load), static: () => { $('#f-as').value = 'static'; $$('.seg button').forEach(b => b.classList.toggle('on', b.dataset.act === 'static')); }, dhcp: () => { $('#f-as').value = 'dhcp'; $$('.seg button').forEach(b => b.classList.toggle('on', b.dataset.act === 'dhcp')); },
       sugip: () => { const used = net24(), base = (val('f-ip') || used[0] || '192.168.1.1').split('.').slice(0, 3).join('.'); let m = 0; used.filter(x => x.startsWith(base + '.')).forEach(x => m = Math.max(m, +x.split('.')[3])); $('#f-ip').value = base + '.' + Math.min(254, m + 1); },
       pullmask: () => { const f = ifs.find(x => x.mask); if (f) $('#f-mask').value = f.mask; }, uplink: () => { $('#f-desc').value = 'Uplink to Core'; $('#f-tr').value = '1'; }, host: () => { $('#f-desc').value = 'Host Port'; $('#f-tr').value = '0'; },
-      apply: async () => { if (val('f-as') === 'static' && val('f-ip') && !isIP(val('f-ip'))) return toast('IP address must be a valid IPv4 address', true); if (val('f-mask') && maskPrefix(val('f-mask')) == null) return toast('Subnet mask must be dotted (255.255.255.0) or a /prefix', true); done(await apply({ kind: 'interface', interface: cur, assignment: val('f-as'), ip: val('f-ip'), mask: val('f-mask'), description: val('f-desc'), vlan: val('f-vlan'), trunk: val('f-tr') === '1' }, 'Interface ' + cur), load); } });
+      apply: async () => { if (val('f-as') === 'static' && val('f-ip') && !isIP(val('f-ip'))) return fail('f-ip', 'IP address must be a valid IPv4 address'); if (val('f-mask') && maskPrefix(val('f-mask')) == null) return fail('f-mask', 'Subnet mask must be dotted (255.255.255.0) or a /prefix'); done(await apply({ kind: 'interface', interface: cur, assignment: val('f-as'), ip: val('f-ip'), mask: val('f-mask'), description: val('f-desc'), vlan: val('f-vlan'), trunk: val('f-tr') === '1' }, 'Interface ' + cur), load); } });
   };
   const load = async () => { const n = await api('inventory?kind=interfaces'); ifs.splice(0, ifs.length, ...n); S.ifs = ifs; draw(); }; draw();
 }
@@ -225,9 +239,9 @@ async function vDhcp() {
     }; $('#d-net').oninput = m; m();
     wire({ new: () => { cur = {}; draw(); }, rm: async () => done(await apply({ kind: 'dhcp', name: cur.name, action: 'remove' }, 'Remove pool ' + cur.name), () => vDhcp()), autofill: () => { const c = calc(S.calc); if (c) { $('#d-net').value = c.net + '/' + c.p; m(); } else toast('Enter a network in the Subnet Calculator tab first', true); },
       usegw: () => { const c = m(); if (c) $('#d-gw').value = c.first; }, dgoogle: () => $('#d-dns').value = '8.8.8.8, 8.8.4.4', dcf: () => $('#d-dns').value = '1.1.1.1, 1.0.0.1',
-      apply: async () => { const c = calc(val('d-net')); if (!c) return toast('Network must look like 10.50.0.0/22', true);
-        const gw = val('d-gw'); if (gw && (!isIP(gw) || ip2n(gw) < ip2n(c.net) || ip2n(gw) > ip2n(c.bc))) return toast('Gateway must be an address inside ' + c.net + '/' + c.p, true);
-        const st = val('d-start'); if (st && (!isIP(st) || ip2n(st) < ip2n(c.net) || ip2n(st) > ip2n(c.bc))) return toast('Starting IP must be inside ' + c.net + '/' + c.p, true);
+      apply: async () => { const c = calc(val('d-net')); if (!c) return fail('d-net', 'Network must look like 10.50.0.0/22');
+        const gw = val('d-gw'); if (gw && (!isIP(gw) || ip2n(gw) < ip2n(c.net) || ip2n(gw) > ip2n(c.bc))) return fail('d-gw', 'Gateway must be an address inside ' + c.net + '/' + c.p);
+        const st = val('d-start'); if (st && (!isIP(st) || ip2n(st) < ip2n(c.net) || ip2n(st) > ip2n(c.bc))) return fail('d-start', 'Starting IP must be inside ' + c.net + '/' + c.p);
         done(await apply({ kind: 'dhcp', name: val('d-name'), network: c.net, mask: c.mask, gateway: val('d-gw'), dns: val('d-dns'), start_ip: val('d-start'), lease_days: val('d-ld'), lease_hours: val('d-lh'), lease_minutes: val('d-lm') }, 'DHCP pool'), () => vDhcp()); } });
   }; draw();
 }
@@ -246,7 +260,7 @@ async function vVlans() {
     $('#v-name').oninput = () => setMsg('v-name', val('v-name') && !nameOK(val('v-name')) ? 'Use 1–32 letters, digits, hyphen or underscore. No spaces.' : '', true);
     wire({ new: () => { cur = {}; draw(); }, rm: async () => done(await apply({ kind: 'vlan', vlan_id: cur.id, action: 'remove' }, 'Remove VLAN ' + cur.id), () => vVlans()), next: () => { const ids = new Set(vl.map(v => v.id)); let n = 2; while (ids.has(n)) n++; $('#v-id').value = n; },
       p10: () => { $('#v-name').value = 'VLAN10'; }, pm: () => { $('#v-name').value = 'MGMT'; }, pv: () => { $('#v-name').value = 'VOICE'; }, auto: () => { $('#v-allow').value = vl.map(v => v.id).join(','); },
-      apply: async () => { if (!inRange(val('v-id'), 1, 4094)) return toast('VLAN ID must be 1–4094', true); if (!nameOK(val('v-name'))) return toast('Enter a VLAN name (1–32 letters, digits, _ or -)', true); done(await apply({ kind: 'vlan', vlan_id: val('v-id'), name: val('v-name') }, 'VLAN ' + val('v-id')), () => vVlans()); } });
+      apply: async () => { if (!inRange(val('v-id'), 1, 4094)) return fail('v-id', 'VLAN ID must be 1–4094'); if (!nameOK(val('v-name'))) return fail('v-name', 'Enter a VLAN name (1–32 letters, digits, _ or -)'); done(await apply({ kind: 'vlan', vlan_id: val('v-id'), name: val('v-name') }, 'VLAN ' + val('v-id'), { vlan_id: 'v-id' }), () => vVlans()); } });
   }; draw();
 }
 
@@ -280,8 +294,8 @@ async function vRouting(tab = 'dynamic') {
     a0: () => $('#r-area').value = 0, a1: () => $('#r-area').value = 1,
     autoid: () => { const used = new Set(r.dynamic.map(d => +d.process)); let n = 1; while (used.has(n)) n++; $('#r-pid').value = n; },
     pull: () => { $('#r-nets').value = ifs.filter(i => i.ip && i.mask).map(i => { const c = calc(i.ip + '/' + calcMask(i.mask)); return c.net + '/' + c.p; }).join('\n'); },
-    apply: async () => { if (!inRange(val('r-pid'), 1, 65535)) return toast('Process ID / AS must be 1–65535', true); if (val('r-proto') === 'OSPF' && val('r-area') && !/^\d+$/.test(val('r-area'))) return toast('OSPF area must be a whole number', true); done(await apply({ kind: 'dynamic_route', protocol: val('r-proto'), process_id: val('r-pid'), networks: val('r-nets'), area: val('r-area') || 0 }, 'Dynamic routing'), () => vRouting('dynamic')); },
-    applys: async () => { const c = calc(val('s-net')); const network = c ? c.net : val('s-net'); const mask = c ? c.mask : val('s-mask'); if (!isIP(network)) return toast('Destination network must be a valid IPv4 network', true); if (maskPrefix(mask) == null) return toast('Subnet mask must be dotted or a /prefix', true); if (!isIP(val('s-nh'))) return toast('Next hop must be a valid IPv4 address', true); done(await apply({ kind: 'static_route', network, mask, next_hop: val('s-nh') }, 'Static route'), () => vRouting('static')); } });
+    apply: async () => { if (!inRange(val('r-pid'), 1, 65535)) return fail('r-pid', 'Process ID / AS must be 1–65535'); if (val('r-proto') === 'OSPF' && val('r-area') && !/^\d+$/.test(val('r-area'))) return fail('r-area', 'OSPF area must be a whole number'); done(await apply({ kind: 'dynamic_route', protocol: val('r-proto'), process_id: val('r-pid'), networks: val('r-nets'), area: val('r-area') || 0 }, 'Dynamic routing', { process_id: 'r-pid', area: 'r-area' }), () => vRouting('dynamic')); },
+    applys: async () => { const c = calc(val('s-net')); const network = c ? c.net : val('s-net'); const mask = c ? c.mask : val('s-mask'); if (!isIP(network)) return fail('s-net', 'Destination network must be a valid IPv4 network'); if (maskPrefix(mask) == null) return fail('s-mask', 'Subnet mask must be dotted or a /prefix'); if (!isIP(val('s-nh'))) return fail('s-nh', 'Next hop must be a valid IPv4 address'); done(await apply({ kind: 'static_route', network, mask, next_hop: val('s-nh') }, 'Static route'), () => vRouting('static')); } });
 }
 
 async function vEtherchannel() {
@@ -299,7 +313,7 @@ async function vEtherchannel() {
     $$('.ifc').forEach(c => c.onclick = () => { mem.has(c.dataset.if) ? mem.delete(c.dataset.if) : mem.add(c.dataset.if); c.classList.toggle('on'); count(); });
     wire({ next: () => { const u = new Set(d.groups.map(g => g.group)); let n = 1; while (u.has(n)) n++; $('#e-g').value = n; }, rm: async () => done(await apply({ kind: 'etherchannel', group: cur.group, action: 'remove' }, 'Remove channel-group ' + cur.group), () => vEtherchannel()), best: () => { $('#e-p').value = 'LACP'; modes(); },
       gen: () => { $('#e-d').value = `Po${val('e-g')} bundle: ${[...mem].join(', ')}`; }, bundle: () => { const free = phys.filter(i => !i.channel).slice(0, 2).map(i => i.short); mem = new Set(free); draw(); },
-      apply: async () => { if (!inRange(val('e-g'), 1, 48)) return toast('Group number must be 1–48', true); if (mem.size < 2) return toast('Select at least 2 member interfaces', true); done(await apply({ kind: 'etherchannel', group: val('e-g'), protocol: val('e-p'), mode: val('e-m'), interfaces: [...mem], description: val('e-d') }, 'EtherChannel'), () => vEtherchannel()); } });
+      apply: async () => { if (!inRange(val('e-g'), 1, 48)) return fail('e-g', 'Group number must be 1–48'); if (mem.size < 2) return toast('Select at least 2 member interfaces', true); done(await apply({ kind: 'etherchannel', group: val('e-g'), protocol: val('e-p'), mode: val('e-m'), interfaces: [...mem], description: val('e-d') }, 'EtherChannel', { group: 'e-g' }), () => vEtherchannel()); } });
   }; draw();
 }
 
@@ -316,7 +330,7 @@ async function vPortsec() {
     const pmaxCheck = () => { const v = val('p-max'); const bad = v && !inRange(v, 1, 8192); setMsg('p-max', bad ? 'Max MACs must be a whole number from 1 to 8192.' : '', bad); };
     $('#p-max').oninput = pmaxCheck; pmaxCheck();
     $$('.seg button').forEach(b => b.onclick = () => { pol.violation = b.dataset.v; $$('.seg button').forEach(x => x.classList.toggle('on', x === b)); }); $('#p-st').onclick = () => { pol.sticky = !pol.sticky; $('#p-st').classList.toggle('on', pol.sticky); };
-    const go = async en => { if (en && !inRange(val('p-max'), 1, 8192)) return toast('Max MACs must be 1–8192', true); done(await apply({ kind: 'portsec', interfaces: [...sel], enabled: en, max_mac: val('p-max'), violation: pol.violation, sticky: pol.sticky }, 'Port security'), () => vPortsec()); };
+    const go = async en => { if (en && !inRange(val('p-max'), 1, 8192)) return fail('p-max', 'Max MACs must be 1–8192'); done(await apply({ kind: 'portsec', interfaces: [...sel], enabled: en, max_mac: val('p-max'), violation: pol.violation, sticky: pol.sticky }, 'Port security', { max_mac: 'p-max' }), () => vPortsec()); };
     wire({ auto: () => { pol = { max: 1, violation: 'shutdown', sticky: true }; draw(); }, apply: () => go(true), off: () => go(false) });
   }; draw();
 }

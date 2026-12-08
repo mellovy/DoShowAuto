@@ -260,3 +260,18 @@ def test_b_default_path_unchanged():
         ["ip route 10.1.1.0 255.255.255.0 10.0.0.1"]
     with pytest.raises(ValueError, match="Unknown configuration type"):
         _b({"kind": "nope"})
+
+
+def test_field_errors_name_their_form_field():
+    import pytest
+    from app import commands as cmd
+    for call, field in [
+        (lambda: cmd.enable_secret("short"), "secret"),
+        (lambda: cmd.hostname("bad host!"), "hostname"),
+        (lambda: cmd.vlan(5000), "vlan_id"),
+        (lambda: cmd.dynamic_routing("OSPF", 70000, "10.0.0.0"), "process_id"),
+    ]:
+        with pytest.raises(cmd.FieldError) as ei:
+            call()
+        assert ei.value.field == field
+        assert isinstance(ei.value, ValueError)  # existing `except ValueError` handlers still work
