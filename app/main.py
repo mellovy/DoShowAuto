@@ -90,9 +90,17 @@ def cur_device():
     return db.device_creds(cherrypy.session.get("device_id"))
 
 
-def bad(msg, code=400):
+def bad(msg, code=400, field=None):
     cherrypy.response.status = code
-    return {"error": str(msg)}
+    r = {"error": str(msg)}
+    if field:
+        r["field"] = field  # lets the UI show the message next to the offending input
+    return r
+
+
+def invalid(e):
+    f = getattr(e, "field", None)
+    return bad(str(e) if f else f"Invalid input: {e}", field=f)
 
 
 def ago(ts):
@@ -308,7 +316,7 @@ class Api:
             creds = cur_device()
             cmds = _b(p, creds.get("caps"))
         except (ValueError, KeyError) as e:
-            return bad(f"Invalid input: {e}")
+            return invalid(e)
         return {"ok": True, "commands": cmds, "preview_id": _fingerprint(cmds, creds["id"])}
 
     @cherrypy.expose
@@ -322,7 +330,7 @@ class Api:
             creds = cur_device()
             cmds = _b(p, creds.get("caps"))
         except (ValueError, KeyError) as e:
-            return bad(f"Invalid input: {e}")
+            return invalid(e)
         if p.get("preview_id") != _fingerprint(cmds, creds["id"]):
             return bad("The reviewed commands no longer match the preview. Review again.", 409)
         try:

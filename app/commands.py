@@ -2,6 +2,14 @@
 import ipaddress
 import re
 
+
+class FieldError(ValueError):
+    """A ValueError that names the form field it belongs to, so the UI can show it inline."""
+
+    def __init__(self, msg, field=None):
+        super().__init__(msg)
+        self.field = field
+
 _NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
 _HOSTNAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _IFACE = re.compile(r"^([A-Za-z][A-Za-z-]*)\s?(\d+(?:/\d+)*(?:\.\d+)?)$")
@@ -29,9 +37,9 @@ def _name(v, what, maxlen=63):
 
 def _hostname(v):
     if not _HOSTNAME.match(v or ""):
-        raise ValueError(
+        raise FieldError(
             f"Invalid hostname: {v!r} (1-63 chars, letters/digits/hyphens, "
-            "must start and end with a letter or digit)")
+            "must start and end with a letter or digit)", "hostname")
     return v
 
 
@@ -53,17 +61,17 @@ def _vlan(v):
     try:
         n = int(v)
     except (TypeError, ValueError):
-        raise ValueError(f"Invalid VLAN ID {v!r}: must be a number 1-4094")
+        raise FieldError(f"Invalid VLAN ID {v!r}: must be a number 1-4094", "vlan_id")
     if not 1 <= n <= 4094:
-        raise ValueError(f"Invalid VLAN ID {n}: must be 1-4094")
+        raise FieldError(f"Invalid VLAN ID {n}: must be 1-4094", "vlan_id")
     return n
 
 
 def _banner_text(t):
     if not t or not str(t).strip():
-        raise ValueError("Banner text must not be empty")
+        raise FieldError("Banner text must not be empty", "banner")
     if "^" in t:
-        raise ValueError("Banner text must not contain '^' (the banner delimiter)")
+        raise FieldError("Banner text must not contain '^' (the banner delimiter)", "banner")
     return t
 
 
@@ -101,7 +109,7 @@ def hostname(name):
 
 def enable_secret(secret):
     if len(secret or "") < 8:
-        raise ValueError("Enable secret must be at least 8 characters")
+        raise FieldError("Enable secret must be at least 8 characters", "secret")
     return [f"enable secret {secret}"]
 
 
@@ -306,9 +314,9 @@ def _area(a):
         else:
             val = int(s)
     except (TypeError, ValueError):
-        raise ValueError(f"Invalid OSPF area {a!r}: use 0-4294967295 or dotted form 0.0.0.0")
+        raise FieldError(f"Invalid OSPF area {a!r}: use 0-4294967295 or dotted form 0.0.0.0", "area")
     if not 0 <= val <= 4294967295:
-        raise ValueError(f"Invalid OSPF area {a!r}: must be 0-4294967295")
+        raise FieldError(f"Invalid OSPF area {a!r}: must be 0-4294967295", "area")
     return val
 
 
@@ -325,9 +333,9 @@ def dynamic_routing(protocol, process_id, networks, area=0):
     try:
         pid = int(process_id)
     except (TypeError, ValueError):
-        raise ValueError(f"Invalid process ID / AS {process_id!r}: must be an integer 1-65535")
+        raise FieldError(f"Invalid process ID / AS {process_id!r}: must be an integer 1-65535", "process_id")
     if not 1 <= pid <= 65535:
-        raise ValueError(f"Invalid process ID / AS {pid}: must be 1-65535")
+        raise FieldError(f"Invalid process ID / AS {pid}: must be 1-65535", "process_id")
     if protocol == "ospf":
         a = _area(area)
         return [f"router ospf {pid}"] + [f"network {n.network_address} {_wild(n.netmask)} area {a}" for n in nets]
@@ -343,9 +351,9 @@ def etherchannel(group, protocol, interfaces, mode=None, description=None):
     try:
         g = int(group)
     except (TypeError, ValueError):
-        raise ValueError(f"Invalid channel group {group!r}: must be an integer 1-48")
+        raise FieldError(f"Invalid channel group {group!r}: must be an integer 1-48", "group")
     if not 1 <= g <= 48:
-        raise ValueError(f"Invalid channel group {g}: must be 1-48")
+        raise FieldError(f"Invalid channel group {g}: must be 1-48", "group")
     protocol = (protocol or "lacp").lower()
     if protocol not in _PO_MODES:
         raise ValueError(f"Invalid protocol {protocol!r}: must be LACP, PAgP or Static")
@@ -375,9 +383,9 @@ def port_security(interfaces, enabled=True, max_mac=1, violation="shutdown", sti
         try:
             mm = int(max_mac)
         except (TypeError, ValueError):
-            raise ValueError(f"Invalid max MAC count {max_mac!r}: must be an integer 1-8192")
+            raise FieldError(f"Invalid max MAC count {max_mac!r}: must be an integer 1-8192", "max_mac")
         if not 1 <= mm <= 8192:
-            raise ValueError(f"Invalid max MAC count {mm}: must be 1-8192")
+            raise FieldError(f"Invalid max MAC count {mm}: must be 1-8192", "max_mac")
     for i in ifs:
         out.append(f"interface {i}")
         if not enabled:
@@ -412,9 +420,9 @@ def etherchannel_remove(group):
     try:
         g = int(group)
     except (TypeError, ValueError):
-        raise ValueError(f"Invalid channel group {group!r}: must be an integer 1-48")
+        raise FieldError(f"Invalid channel group {group!r}: must be an integer 1-48", "group")
     if not 1 <= g <= 48:
-        raise ValueError(f"Invalid channel group {g}: must be 1-48")
+        raise FieldError(f"Invalid channel group {g}: must be 1-48", "group")
     return [f"no interface Port-channel {g}"]
 
 
@@ -433,5 +441,5 @@ def routing_remove(protocol, process):
     except (TypeError, ValueError):
         raise ValueError(f"Invalid process ID / AS {process!r}: must be an integer 1-65535")
     if not 1 <= pid <= 65535:
-        raise ValueError(f"Invalid process ID / AS {pid}: must be 1-65535")
+        raise FieldError(f"Invalid process ID / AS {pid}: must be 1-65535", "process_id")
     return [f"no router {protocol} {pid}"]
