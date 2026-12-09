@@ -1,10 +1,46 @@
-import hashlib, html, os, time
+import hashlib, html, json, os, re, time
 import cherrypy
 from . import commands as cmd, db, device, parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_USER = lambda: os.environ.get("DEVICE_USER", "admin")
 _fails = {}
+
+
+def mgmt_shutdown_blocked(commands, running_cfg, host):
+    """Pure guard: return the interface name carrying `host` (the SSH/management address)
+    if `commands` would shut it down, else ''. Shutting that interface would drop the
+    SSH session and lock the operator out of the device."""
+    if not running_cfg or not host:
+        return ""
+    ip_of, cur = {}, ""
+    for line in running_cfg.splitlines():
+        s = line.strip()
+        if s.startswith("interface "):
+            cur = s.split(None, 1)[1]
+        elif s.startswith("!"):
+            cur = ""
+        elif s.startswith("ip address ") and cur and len(s.split()) >= 3:
+            ip_of[cur] = s.split()[2]
+    mgmt = next((n for n, ip in ip_of.items() if ip == host), "")
+    if not mgmt:
+        return ""
+    cur = ""
+    for line in commands or []:
+        s = line.strip()
+        if s.startswith("interface "):
+            cur = s.split(None, 1)[1]
+        elif s == "shutdown" and cur == mgmt:
+            return mgmt
+    return ""
+
+
+def _safe_parse(fn, *args, empty):
+    """One malformed device output must not error the whole inventory response."""
+    try:
+        return fn(*args)
+    except Exception:
+        return empty
 
 
 def shell(page):
@@ -69,8 +105,18 @@ def ago(ts):
 
 
 # kind -> command builder (SRS 4.1.3 / screens 3.1.1.2 - 3.1.1.8)
-def _b(p):
+def _b(p, caps=None):
     k = p.get("kind")
+    if isinstance(caps, dict):  # gate on False only: missing/True/empty caps stay permissive
+        fs = caps.get("featureset", "unknown")
+        if k in ("static_route", "dynamic_route") and caps.get("routing") is False:
+            raise ValueError(f"This device's image does not support IP routing (detected {fs}).")
+        if k == "dhcp" and caps.get("dhcp_server") is False:
+            raise ValueError(f"This device's image does not provide a DHCP server (detected {fs}).")
+        if k == "interface" and p.get("ip") and caps.get("routed_ports") is False:
+            raise ValueError(f"This device's image does not support IP addresses on physical ports (detected {fs}).")
+        if k in ("vlan", "etherchannel", "portsec") and caps.get("switching") is False:
+            raise ValueError(f"This device's image does not support switching features (detected {fs}).")
     if p.get("action", "set") == "remove":
         if k == "vlan":
             return cmd.vlan_remove(p["vlan_id"])
@@ -127,6 +173,10 @@ class Api:
         for d in rows:
             if d["id"] == did:
                 dev = {k: d[k] for k in ("id", "name", "host", "status", "network")}
+                try:
+                    dev["caps"] = json.loads(d.get("caps") or "{}")
+                except (TypeError, ValueError):
+                    dev["caps"] = {}
         return {"user": db.get_user(u) or {"username": u, "email": ""}, "networks": nets or [net], "network": net,
                 "device": dev, "ai_mode": db.setting("ai_mode", "local")}
 
@@ -231,21 +281,21 @@ class Api:
             raw = device.inventory_raw(cur_device())
         except Exception as e:
             return bad(e)
-        ifs = parse.interfaces(raw["cfg"], raw["brief"])
+        ifs = _safe_parse(parse.interfaces, raw["cfg"], raw["brief"], empty=[])
         for i in ifs:
             i["short"] = parse.short(i["name"])
         if kind == "interfaces":
             return ifs
         if kind == "vlans":
-            return parse.vlans(raw["vlan"])
+            return _safe_parse(parse.vlans, raw["vlan"], empty=[])
         if kind == "dhcp":
-            return parse.dhcp_pools(raw["cfg"], raw["dhcp"])
+            return _safe_parse(parse.dhcp_pools, raw["cfg"], raw["dhcp"], empty=[])
         if kind == "routes":
-            return parse.routes(raw["cfg"])
+            return _safe_parse(parse.routes, raw["cfg"], empty={"static": [], "dynamic": []})
         if kind == "etherchannel":
-            return {"groups": parse.etherchannels(raw["ec"], ifs), "interfaces": ifs}
+            return {"groups": _safe_parse(parse.etherchannels, raw["ec"], ifs, empty=[]), "interfaces": ifs}
         if kind == "portsec":
-            v = parse.portsec_counts(raw["ps"])
+            v = _safe_parse(parse.portsec_counts, raw["ps"], empty={})
             return [dict(i, violations=v.get(i["short"], 0)) for i in ifs if i["name"].startswith(("Gigabit", "Fast", "Ten"))]
         return bad("Unknown inventory", 404)
 
@@ -255,8 +305,8 @@ class Api:
     def preview(self):
         auth(); p = jin()
         try:
-            cmds = _b(p)
             creds = cur_device()
+            cmds = _b(p, creds.get("caps"))
         except (ValueError, KeyError) as e:
             return bad(f"Invalid input: {e}")
         return {"ok": True, "commands": cmds, "preview_id": _fingerprint(cmds, creds["id"])}
@@ -269,23 +319,29 @@ class Api:
         if not p.get("confirm"):
             return bad("Review the command preview and confirm before deploying.", 409)
         try:
-            cmds = _b(p)
             creds = cur_device()
+            cmds = _b(p, creds.get("caps"))
         except (ValueError, KeyError) as e:
             return bad(f"Invalid input: {e}")
         if p.get("preview_id") != _fingerprint(cmds, creds["id"]):
             return bad("The reviewed commands no longer match the preview. Review again.", 409)
         try:
-            bid = db.save_backup(creds["id"], device.running_config(creds))
+            cfg = device.running_config(creds)
+            bid = db.save_backup(creds["id"], cfg)
         except Exception as e:
             return bad(f"Pre-change backup failed; deployment aborted: {e}", 502)
+        blocked = mgmt_shutdown_blocked(cmds, cfg, creds.get("host"))
+        if blocked:
+            return bad(f"Refusing to shut down the management interface ({blocked}); that would drop the SSH session.", 409)
         try:
             out = device.push(creds, cmds)
         except Exception as e:
             return bad(f"SSH error: {e}", 502)
         db.audit(u, creds["host"], "; ".join(cmds), out)
         if device.has_error(out):
-            return {"ok": False, "commands": cmds, "output": out, "backup_id": bid, "error": "The device rejected one or more commands."}
+            first = device.error_line(out)
+            return {"ok": False, "commands": cmds, "output": out, "backup_id": bid,
+                    "error": "The device rejected one or more commands." + (f" First error: {first}" if first else "")}
         return {"ok": True, "commands": cmds, "output": out, "backup_id": bid}
 
     @cherrypy.expose
@@ -402,7 +458,8 @@ def _seed_demo_device():
         if db.devices():
             return
         db.upsert_device("Default-Network", "10.0.0.1", DEFAULT_USER(), "mock", "mock", "core-switch-01",
-                         {"platform": "Cisco C9300-24T", "version": "17.06.03", "mgmt_if": "GigabitEthernet0/1"})
+                         {"platform": "Cisco C9300-24T", "version": "17.06.03", "mgmt_if": "GigabitEthernet0/1",
+                          "caps": device.capabilities(device.MOCK_OUT["show version"])})
         print("DSA_MOCK: seeded simulated device core-switch-01 (10.0.0.1)")
     except Exception as e:
         print("DSA_MOCK: seed skipped:", e)

@@ -109,8 +109,32 @@ def session(creds):
         c.disconnect()
 
 
+def _safe_send(c, cmd):
+    """One unsupported 'show' must not abort the rest of the inventory (stripped Layer-2 IOU images)."""
+    try:
+        return c.send_command(cmd)
+    except Exception:
+        return ""
+
+
+_ERR_PHRASES = ("wrong parameter", "incomplete command", "invalid input", "ambiguous command", "unrecognized command")
+
+
+def error_line(out):
+    """First offending line (stripped) in device output, or '' if it looks clean."""
+    for line in (out or "").splitlines():
+        s = line.strip()
+        if re.match(r"^\s*%\s", line) or re.fullmatch(r"\^", s):
+            return s
+        low = s.lower()
+        if any(p in low for p in _ERR_PHRASES):
+            return s
+    return ""
+
+
 def has_error(out):
-    return bool(re.search(r"^\s*% ", out or "", re.M))
+    """True if the device echoed an IOS/IOU error anywhere in the output."""
+    return bool(error_line(out))
 
 
 def push(creds, commands):
@@ -132,6 +156,23 @@ def write_memory(creds):
         return c.save_config()
 
 
+def capabilities(version_text):
+    """Capability profile derived from `show version` (contract the UI gates config against).
+    Unknown images stay permissive: never hide a feature we cannot disprove."""
+    t = (version_text or "").upper()
+    if "LINUXL2" in t or "L2-IPBASE" in t:
+        return {"family": "switch", "featureset": "l2-ipbase", "routing": False,
+                "dhcp_server": False, "routed_ports": False, "switching": True}
+    if "LINUXL3" in t or "L3-" in t:
+        return {"family": "router", "featureset": "l3", "routing": True,
+                "dhcp_server": True, "routed_ports": True, "switching": True}
+    if any(s in t for s in ("C9300", "C2960", "CATALYST", "CISCO IOS SOFTWARE", "IOS-SOFTWARE")):
+        return {"family": "switch", "featureset": "full", "routing": True,
+                "dhcp_server": True, "routed_ports": True, "switching": True}
+    return {"family": "unknown", "featureset": "unknown", "routing": True,
+            "dhcp_server": True, "routed_ports": True, "switching": True}
+
+
 def probe(creds):
     """Connectivity check plus the facts shown on the Devices page."""
     with session(creds) as c:
@@ -139,18 +180,22 @@ def probe(creds):
         brief = c.send_command("show ip interface brief")
         cfg = c.send_command("show running-config | include ^hostname")
     host = re.search(r"^hostname (\S+)", cfg or "", re.M) or re.search(r"^hostname (\S+)", MOCK_CFG if MOCK else "", re.M)
-    plat = re.search(r"^cisco (\S+)", ver, re.M | re.I)
+    plat = re.search(r"^cisco (\S+)", ver, re.M | re.I) or re.search(r"\((I86BI_\S+?)\)", ver)
     vers = re.search(r"Version ([\w.()]+)", ver)
     mgmt = next((l.split()[0] for l in brief.splitlines() if l.split()[1:2] == [creds["host"]]), "")
     return {"hostname": host.group(1) if host else creds["host"], "platform": f"Cisco {plat.group(1)}" if plat else "Cisco IOS",
-            "version": vers.group(1).rstrip(",") if vers else "", "mgmt_if": mgmt}
+            "version": vers.group(1).rstrip(",") if vers else "", "mgmt_if": mgmt, "caps": capabilities(ver)}
 
 
 def inventory_raw(creds):
-    with session(creds) as c:
-        return {"cfg": c.send_command("show running-config"),
-                "brief": c.send_command("show ip interface brief"),
-                "vlan": c.send_command("show vlan brief"),
-                "dhcp": c.send_command("show ip dhcp pool"),
-                "ec": c.send_command("show etherchannel summary"),
-                "ps": c.send_command("show port-security")}
+    """Per-command isolation: one unsupported 'show' yields '' for that key, the rest still run."""
+    try:
+        with session(creds) as c:
+            return {"cfg": _safe_send(c, "show running-config"),
+                    "brief": _safe_send(c, "show ip interface brief"),
+                    "vlan": _safe_send(c, "show vlan brief"),
+                    "dhcp": _safe_send(c, "show ip dhcp pool"),
+                    "ec": _safe_send(c, "show etherchannel summary"),
+                    "ps": _safe_send(c, "show port-security")}
+    except Exception:
+        return {k: "" for k in ("cfg", "brief", "vlan", "dhcp", "ec", "ps")}

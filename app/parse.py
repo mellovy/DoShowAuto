@@ -54,7 +54,10 @@ def interfaces(cfg, brief=""):
             elif l == "switchport port-security":
                 d["portsec"]["enabled"] = True
             elif l.startswith("switchport port-security maximum "):
-                d["portsec"]["max"] = int(l.split()[-1])
+                try:
+                    d["portsec"]["max"] = int(l.split()[-1])
+                except ValueError:
+                    pass
             elif l.startswith("switchport port-security violation "):
                 d["portsec"]["violation"] = l.split()[-1]
             elif l == "switchport port-security mac-address sticky":
@@ -109,12 +112,15 @@ def dhcp_pools(cfg, pool_out=""):
             elif l.startswith("lease "):
                 p["lease"] = " ".join(l.split()[1:])
         if p["network"]:
-            n = ipaddress.IPv4Network(f"{p['network']}/{p['mask']}", strict=False)
-            hosts = list(n.hosts())
-            usable = [h for h in hosts if not any(a <= h <= b2 for a, b2 in excl)] if len(hosts) <= 4096 else hosts
-            p["prefix"] = n.prefixlen
-            p["range"] = f".{str(usable[0]).split('.')[-1]} - .{str(usable[-1]).split('.')[-1]}" if usable else "-"
-            p["total"] = len(usable)
+            try:
+                n = ipaddress.IPv4Network(f"{p['network']}/{p['mask']}", strict=False)
+                hosts = list(n.hosts())
+                usable = [h for h in hosts if not any(a <= h <= b2 for a, b2 in excl)] if len(hosts) <= 4096 else hosts
+                p["prefix"] = n.prefixlen
+                p["range"] = f".{str(usable[0]).split('.')[-1]} - .{str(usable[-1]).split('.')[-1]}" if usable else "-"
+                p["total"] = len(usable)
+            except ValueError:
+                pass  # malformed network/mask: keep the pool, derived fields stay empty
         used, total = leases.get(p["name"], (0, p.get("total", 0)))
         p["leased"], p["total"] = used, total or p.get("total", 0)
         p["status"] = "Near Capacity" if p["total"] and used / p["total"] >= 0.9 else "Active"

@@ -18,6 +18,10 @@ const field = (label, id, v = '', attrs = '', extra = '', hint = '') => `<label 
 const lk = (txt, id) => `<button class="link" data-act="${id}">${txt}</button>`;
 const chips = (arr) => arr.map(([t, a]) => `<span class="chip" data-act="${a}">${t}</span>`).join('');
 const panel = (title, body) => `<div class="pdet"><h4>${title}</h4><div class="in">${body}</div></div>`;
+// device capability gate (S.me.device.caps; undefined until the backend reports it):
+// undefined/true = allowed, only an explicit false disables the feature
+const caps = () => (S.me && S.me.device && S.me.device.caps) || {};
+const allows = k => caps()[k] !== false;
 
 // Every redraw swaps all of main's content. Shadow the innerHTML setter on main so a
 // redraw keeps the scroll position and the focused field/selection (no jump, no lost
@@ -145,6 +149,8 @@ async function boot() {
   const sel = $('#network'); sel.innerHTML = S.me.networks.map(n => `<option ${n === S.me.network ? 'selected' : ''}>${esc(n)}</option>`).join('') + '<option value="__new">+ New network...</option>';
   sel.onchange = async () => { let n = sel.value; if (n === '__new') { n = (window.prompt('New network name') || '').trim(); if (!n) { sel.value = S.me.network; return; } } await api('network', { name: n }); location.reload(); };
   $$('nav.tabs > a, nav.tabs .dd > a').forEach(a => a.classList.toggle('on', a.dataset.p === PAGE));
+  $$('#cfgmenu a').forEach(a => { const g = VIEWCAP[a.hash.slice(1)]; if (g && !allows(g[0])) a.style.display = 'none'; });
+  if (PAGE === 'configure' && S.me.device) { const n = profileNote(); if (n) { const el = document.createElement('div'); el.className = 'note'; el.innerHTML = n; main.before(el); } }
   const d = S.me.device; $('#st-dev').textContent = d ? d.name : 'none'; $('#st-state').textContent = d ? d.status : '-'; $('#st-state').style.color = d && d.status === 'Up' ? '#0a7a4b' : '#c62828';
   if ($('#live-title')) $('#live-title').textContent = 'LIVE CONSOLE' + (d ? ': ' + d.name : '');
   initCalc();
@@ -172,36 +178,59 @@ function pageGeneral() {
 // ---- Configure --------------------------------------------------------
 const VIEWS = { interfaces: vInterfaces, dhcp: vDhcp, vlans: vVlans, routing: vRouting, etherchannel: vEtherchannel, portsec: vPortsec };
 const DEFCMD = { interfaces: 'show interfaces status', dhcp: 'show ip dhcp pool', vlans: 'show vlan brief', routing: 'show ip route', etherchannel: 'show etherchannel summary', portsec: 'show port-security' };
-function pageConfigure() { const go = () => { const v = (location.hash || '#interfaces').slice(1); if (needDev()) return; const f = VIEWS[v] || vInterfaces; defaultCmd = DEFCMD[v] || DEFCMD.interfaces; $$('#cfgmenu a').forEach(a => a.style.fontWeight = a.hash === '#' + v ? '700' : ''); f().then(enter).catch(e => { main.innerHTML = `<div class="panel err">${esc(e.message)}</div>`; }); runCmd(defaultCmd); }; window.onhashchange = go; go(); }
+// view -> [required capability, human label]; interfaces is always available
+const VIEWCAP = { routing: ['routing', 'Routing'], dhcp: ['dhcp_server', 'DHCP server'], vlans: ['switching', 'VLANs'], etherchannel: ['switching', 'EtherChannel'], portsec: ['switching', 'Port security'] };
+const capName = { switching: 'switching', routing: 'routing', dhcp_server: 'DHCP server', routed_ports: 'routed ports' };
+function profileNote() {
+  const c = caps(), ks = Object.keys(capName);
+  const on = ks.filter(k => c[k] !== false), off = ks.filter(k => c[k] === false);
+  if (!c.featureset && !off.length) return ''; // nothing detected yet — show nothing
+  const parts = [];
+  if (on.length) parts.push(on.map(k => capName[k]).join(', ') + ' available');
+  if (off.length) parts.push(off.map(k => capName[k]).join(', ') + ' unavailable');
+  return `Detected profile: <b class="mono">${esc(String(c.featureset || 'unknown'))}</b> — ${parts.join('; ')}.`;
+}
+function pageConfigure() { const go = () => { const v = (location.hash || '#interfaces').slice(1); if (needDev()) return; $$('#cfgmenu a').forEach(a => a.style.fontWeight = a.hash === '#' + v ? '700' : '');
+    const gate = VIEWCAP[v];
+    if (gate && !allows(gate[0])) { // device lacks this feature — grounded panel, no inventory call
+      defaultCmd = 'show version';
+      main.innerHTML = `<div class="panel"><h3>&#9940; Not supported on this device</h3><p>This device reports a <b class="mono">${esc(String(caps().featureset || 'unknown'))}</b> image, which does not support ${esc(gate[1])}. Connect a device with that feature to configure it.</p></div>`;
+      enter(); runCmd(defaultCmd); return; }
+    const f = VIEWS[v] || vInterfaces; defaultCmd = DEFCMD[v] || DEFCMD.interfaces; f().then(enter).catch(e => { main.innerHTML = `<div class="panel err">${esc(e.message)}</div>`; }); runCmd(defaultCmd); }; window.onhashchange = go; go(); }
 const net24 = () => S.ifs.map(i => i.ip).filter(Boolean);
 const search = (id, rowsSel) => { const q = $('#' + id); q && (q.oninput = () => $$(rowsSel).forEach(r => r.hidden = !r.textContent.toLowerCase().includes(q.value.toLowerCase()))); };
 const wire = (map) => $$('[data-act]').forEach(e => e.onclick = ev => { ev.stopPropagation(); return busy(e, () => (map[e.dataset.act] || (() => {}))(e)); });
-const done = async (ok, redraw) => { if (ok) { await redraw(); runCmd(defaultCmd); } };
+const done = async (ok, redraw) => { if (ok) { try { await redraw(); runCmd(defaultCmd); } catch (e) { toast(e && e.message ? e.message : 'Reload failed', true); } } };
 
 async function vInterfaces() {
-  const [ifs, vl] = await Promise.all([api('inventory?kind=interfaces'), api('inventory?kind=vlans')]); S.ifs = ifs; let cur = ifs[0] && ifs[0].name;
+  const [ifsRaw, vlRaw] = await Promise.all([api('inventory?kind=interfaces'), api('inventory?kind=vlans')]); const ifs = Array.isArray(ifsRaw) ? ifsRaw : []; const vl = Array.isArray(vlRaw) ? vlRaw : []; S.ifs = ifs; let cur = ifs[0] && ifs[0].name;
   const draw = () => {
     const i = ifs.find(x => x.name === cur) || {};
     main.innerHTML = `<div class="split"><div class="panel"><div class="hl"><h3>&#9919; Interface Inventory</h3><span><input id="q" placeholder="Search interfaces..."> <button class="btn blue sm" data-act="refresh">REFRESH</button></span></div>
     <table><tr><th>INTERFACE<th>STATUS<th>ASSIGNMENT<th>DESCRIPTION<th>IP ADDRESS<th>VLAN<th></tr>${ifs.map(x => `<tr class="clk ${x.name === cur ? 'sel' : ''}" data-n="${esc(x.name)}"><td class="mono">${esc(x.short)}<td><span class="tog ${x.up ? 'on' : ''}" data-tog="${esc(x.name)}"></span> ${x.up ? 'UP' : 'DOWN'}<td>${x.assignment}<td><i>${esc(x.description || '--')}</i><td class="mono">${esc(x.ip || 'unassigned')}${x.mask ? '/' + (calcMask(x.mask)) : ''}<td>${esc(x.vlan || '1')}<td>&#9998;</tr>`).join('')}</table></div>
-    ${panel('DETAILS: ' + esc(i.short || ''), `<div class="seg"><button data-act="static" class="${i.assignment !== 'DHCP' ? 'on' : ''}">STATIC</button><button data-act="dhcp" class="${i.assignment === 'DHCP' ? 'on' : ''}">DHCP</button></div><input type="hidden" id="f-as" value="${i.assignment === 'DHCP' ? 'dhcp' : 'static'}">
-    ${field('IP Address', 'f-ip', i.ip, 'placeholder="10.128.0.1" inputmode="decimal"', lk('SUGGEST NEXT', 'sugip'))}${field('Subnet Mask', 'f-mask', i.mask, 'placeholder="255.255.255.0 or /24"', lk('PULL FROM INVENTORY', 'pullmask'), 'Dotted mask or /prefix — the two are interchangeable.')}${field('Description', 'f-desc', i.description, 'placeholder="Uplink to Core"', '')}<div>${chips([['STANDARD UPLINK', 'uplink'], ['HOST PORT', 'host']])}</div>
+    ${panel('DETAILS: ' + esc(i.short || ''), `${allows('routed_ports') ? `<div class="seg"><button data-act="static" class="${i.assignment !== 'DHCP' ? 'on' : ''}">STATIC</button><button data-act="dhcp" class="${i.assignment === 'DHCP' ? 'on' : ''}">DHCP</button></div><input type="hidden" id="f-as" value="${i.assignment === 'DHCP' ? 'dhcp' : 'static'}">
+    ${field('IP Address', 'f-ip', i.ip, 'placeholder="10.128.0.1" inputmode="decimal"', lk('SUGGEST NEXT', 'sugip'))}${field('Subnet Mask', 'f-mask', i.mask, 'placeholder="255.255.255.0 or /24"', lk('PULL FROM INVENTORY', 'pullmask'), 'Dotted mask or /prefix — the two are interchangeable.')}` : '<small class="hint">This device does not support IP addressing on physical ports. The port toggle, description and VLAN assignment can still be changed.</small>'}
+    ${field('Description', 'f-desc', i.description, 'placeholder="Uplink to Core"', '')}<div>${chips([['STANDARD UPLINK', 'uplink'], ['HOST PORT', 'host']])}</div>
     <label class="f" id="f-vlanwrap">VLAN Assignment<div style="display:flex;gap:6px"><input id="f-vlan" list="vls" placeholder="Search VLAN ID..." value="${i.vlan && i.vlan !== 'Trunk' ? esc(i.vlan) : ''}"><select id="f-tr" style="width:130px"><option value="0">Access VLAN</option><option value="1" ${i.vlan === 'Trunk' ? 'selected' : ''}>Trunk Mode</option></select></div></label><datalist id="vls">${vl.map(v => `<option value="${v.id}">${esc(v.name)}</option>`).join('')}</datalist>
     <button class="btn wide" data-act="apply" style="background:#0a7a4b">&#9654; APPLY CONFIGURATION</button>${cur ? `<button class="btn red wide" data-act="reset">&#8635; RESET INTERFACE${i.short ? ': ' + esc(i.short) : ''}</button>` : ''}`)}</div>`;
     $$('tr[data-n]').forEach(r => r.onclick = e => { if (e.target.dataset.tog) return; cur = r.dataset.n; draw(); });
     $$('[data-tog]').forEach(t => t.onclick = () => busy(t, async () => { const x = ifs.find(y => y.name === t.dataset.tog); await done(await apply({ kind: 'interface', interface: x.name, enabled: !x.up }, x.short + (x.up ? ' shutdown' : ' enabled')), load); }));
     search('q', 'tr[data-n]');
-    $('#f-ip').oninput = () => setMsg('f-ip', val('f-ip') && !isIP(val('f-ip')) ? 'Enter a valid IPv4 address, e.g. 10.128.0.1.' : '', true);
-    $('#f-mask').oninput = () => setMsg('f-mask', val('f-mask') && maskPrefix(val('f-mask')) == null ? 'Enter a dotted mask (255.255.255.0) or a /prefix (/24).' : '', true);
-    $('#f-mask').onblur = () => { const p = maskPrefix(val('f-mask')); if (p != null) $('#f-mask').value = prefixMask(p); };
+    if (allows('routed_ports')) {
+      $('#f-ip').oninput = () => setMsg('f-ip', val('f-ip') && !isIP(val('f-ip')) ? 'Enter a valid IPv4 address, e.g. 10.128.0.1.' : '', true);
+      $('#f-mask').oninput = () => setMsg('f-mask', val('f-mask') && maskPrefix(val('f-mask')) == null ? 'Enter a dotted mask (255.255.255.0) or a /prefix (/24).' : '', true);
+      $('#f-mask').onblur = () => { const p = maskPrefix(val('f-mask')); if (p != null) $('#f-mask').value = prefixMask(p); };
+    }
     const trunk = () => { const t = val('f-tr') === '1', inp = $('#f-vlan'); if (t) { inp.dataset.keep = inp.value || ''; inp.value = ''; } else if (inp.dataset.keep) { inp.value = inp.dataset.keep; inp.dataset.keep = ''; } inp.disabled = t; $('#f-vlanwrap').style.opacity = t ? '.45' : '1'; setMsg('f-vlan', t ? 'Trunk carries the allowed VLANs; the access VLAN field is not used.' : '', false); };
     $('#f-tr').onchange = trunk; trunk();
     wire({ refresh: load, reset: async () => done(await apply({ kind: 'interface', iface: cur, action: 'remove' }, 'Reset interface ' + cur), load), static: () => { $('#f-as').value = 'static'; $$('.seg button').forEach(b => b.classList.toggle('on', b.dataset.act === 'static')); }, dhcp: () => { $('#f-as').value = 'dhcp'; $$('.seg button').forEach(b => b.classList.toggle('on', b.dataset.act === 'dhcp')); },
       sugip: () => { const used = net24(), base = (val('f-ip') || used[0] || '192.168.1.1').split('.').slice(0, 3).join('.'); let m = 0; used.filter(x => x.startsWith(base + '.')).forEach(x => m = Math.max(m, +x.split('.')[3])); $('#f-ip').value = base + '.' + Math.min(254, m + 1); },
       pullmask: () => { const f = ifs.find(x => x.mask); if (f) $('#f-mask').value = f.mask; }, uplink: () => { $('#f-desc').value = 'Uplink to Core'; $('#f-tr').value = '1'; }, host: () => { $('#f-desc').value = 'Host Port'; $('#f-tr').value = '0'; },
-      apply: async () => { if (val('f-as') === 'static' && val('f-ip') && !isIP(val('f-ip'))) return toast('IP address must be a valid IPv4 address', true); if (val('f-mask') && maskPrefix(val('f-mask')) == null) return toast('Subnet mask must be dotted (255.255.255.0) or a /prefix', true); done(await apply({ kind: 'interface', interface: cur, assignment: val('f-as'), ip: val('f-ip'), mask: val('f-mask'), description: val('f-desc'), vlan: val('f-vlan'), trunk: val('f-tr') === '1' }, 'Interface ' + cur), load); } });
+      apply: async () => { const rp = allows('routed_ports');
+        if (rp) { if (val('f-as') === 'static' && val('f-ip') && !isIP(val('f-ip'))) return toast('IP address must be a valid IPv4 address', true); if (val('f-mask') && maskPrefix(val('f-mask')) == null) return toast('Subnet mask must be dotted (255.255.255.0) or a /prefix', true); }
+        done(await apply({ kind: 'interface', interface: cur, ...(rp ? { assignment: val('f-as'), ip: val('f-ip'), mask: val('f-mask') } : {}), description: val('f-desc'), vlan: val('f-vlan'), trunk: val('f-tr') === '1' }, 'Interface ' + cur), load); } });
   };
-  const load = async () => { const n = await api('inventory?kind=interfaces'); ifs.splice(0, ifs.length, ...n); S.ifs = ifs; draw(); }; draw();
+  const load = async () => { const n = await api('inventory?kind=interfaces'); ifs.splice(0, ifs.length, ...(Array.isArray(n) ? n : [])); S.ifs = ifs; draw(); }; draw();
 }
 const calcMask = m => m.split('.').reduce((a, o) => a + (+o).toString(2).replace(/0/g, '').length, 0);
 

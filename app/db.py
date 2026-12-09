@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, os, re, sqlite3
+import base64, hashlib, hmac, json, os, re, sqlite3
 from cryptography.fernet import Fernet
 
 URL = lambda: os.environ["DATABASE_URL"]
@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS tbl_users(id SERIAL PRIMARY KEY, username TEXT UNIQUE
 CREATE TABLE IF NOT EXISTS tbl_devices(id SERIAL PRIMARY KEY, network TEXT NOT NULL DEFAULT 'Default-Network',
   name TEXT NOT NULL, host TEXT UNIQUE NOT NULL, username TEXT NOT NULL, password_enc TEXT NOT NULL, secret_enc TEXT,
   device_type TEXT DEFAULT 'cisco_ios', platform TEXT DEFAULT '', version TEXT DEFAULT '', mgmt_if TEXT DEFAULT '',
-  status TEXT DEFAULT 'Down', last_check TIMESTAMPTZ);
+  caps TEXT DEFAULT '', status TEXT DEFAULT 'Down', last_check TIMESTAMPTZ);
 CREATE TABLE IF NOT EXISTS tbl_backups(id SERIAL PRIMARY KEY, device_id INT REFERENCES tbl_devices(id) ON DELETE CASCADE,
   taken_at TIMESTAMPTZ DEFAULT now(), config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tbl_audit(id SERIAL PRIMARY KEY, at TIMESTAMPTZ DEFAULT now(), username TEXT,
@@ -66,6 +66,12 @@ def init():
         if u and p and not c.q("SELECT 1 FROM tbl_users WHERE username=%s", (u,)):
             salt = os.urandom(16).hex()
             c.q("INSERT INTO tbl_users(username,pw_salt,pw_hash) VALUES(%s,%s,%s)", (u, salt, _hash(p, salt)))
+    # idempotent migration: older databases predate the capability-profile column
+    try:
+        with _Conn() as c:
+            c.q("ALTER TABLE tbl_devices ADD COLUMN caps TEXT DEFAULT ''")
+    except Exception:
+        pass
 
 
 # ---- users -------------------------------------------------------------
@@ -90,23 +96,28 @@ def update_profile(old, username, email, password=None):
 
 
 # ---- devices -----------------------------------------------------------
+def _caps_str(facts):
+    c = facts.get("caps")
+    return json.dumps(c) if isinstance(c, (dict, list)) else (c or "")
+
+
 def upsert_device(network, host, user, pw, secret, name, facts):
     f = _fernet()
     with _Conn() as c:
-        c.q("INSERT INTO tbl_devices(network,name,host,username,password_enc,secret_enc,platform,version,mgmt_if,status,last_check)"
-            " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'Up',now()) ON CONFLICT(host) DO UPDATE SET network=EXCLUDED.network,"
+        c.q("INSERT INTO tbl_devices(network,name,host,username,password_enc,secret_enc,platform,version,mgmt_if,caps,status,last_check)"
+            " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Up',now()) ON CONFLICT(host) DO UPDATE SET network=EXCLUDED.network,"
             " name=EXCLUDED.name, username=EXCLUDED.username, password_enc=EXCLUDED.password_enc, secret_enc=EXCLUDED.secret_enc,"
-            " platform=EXCLUDED.platform, version=EXCLUDED.version, mgmt_if=EXCLUDED.mgmt_if, status='Up', last_check=now()",
+            " platform=EXCLUDED.platform, version=EXCLUDED.version, mgmt_if=EXCLUDED.mgmt_if, caps=EXCLUDED.caps, status='Up', last_check=now()",
             (network, name, host, user, f.encrypt(pw.encode()).decode(), f.encrypt(secret.encode()).decode() if secret else None,
-             facts.get("platform", ""), facts.get("version", ""), facts.get("mgmt_if", "")))
+             facts.get("platform", ""), facts.get("version", ""), facts.get("mgmt_if", ""), _caps_str(facts)))
         return c.q("SELECT id FROM tbl_devices WHERE host=%s", (host,))[0]["id"]
 
 
 def devices(network=None):
     with _Conn() as c:
         if network:
-            return c.q("SELECT id,network,name,host,username,platform,version,mgmt_if,status,last_check FROM tbl_devices WHERE network=%s ORDER BY name", (network,))
-        return c.q("SELECT id,network,name,host,username,platform,version,mgmt_if,status,last_check FROM tbl_devices ORDER BY name")
+            return c.q("SELECT id,network,name,host,username,platform,version,mgmt_if,caps,status,last_check FROM tbl_devices WHERE network=%s ORDER BY name", (network,))
+        return c.q("SELECT id,network,name,host,username,platform,version,mgmt_if,caps,status,last_check FROM tbl_devices ORDER BY name")
 
 
 def networks():
@@ -124,8 +135,8 @@ def set_status(dev_id, status, facts=None):
     with _Conn() as c:
         c.q("UPDATE tbl_devices SET status=%s,last_check=now() WHERE id=%s", (status, dev_id))
         if facts:
-            c.q("UPDATE tbl_devices SET name=%s,platform=%s,version=%s,mgmt_if=%s WHERE id=%s",
-                (facts["hostname"], facts["platform"], facts["version"], facts["mgmt_if"], dev_id))
+            c.q("UPDATE tbl_devices SET name=%s,platform=%s,version=%s,mgmt_if=%s,caps=%s WHERE id=%s",
+                (facts["hostname"], facts["platform"], facts["version"], facts["mgmt_if"], _caps_str(facts), dev_id))
 
 
 def delete_device(dev_id):
@@ -140,9 +151,13 @@ def device_creds(dev_id):
     if not r:
         raise ValueError("No device selected. Connect to a device on the General page first.")
     r, f = r[0], _fernet()
+    try:
+        caps = json.loads(r.get("caps") or "{}")
+    except (TypeError, ValueError):
+        caps = {}
     return {"id": r["id"], "name": r["name"], "device_type": r["device_type"], "host": r["host"], "username": r["username"],
             "password": f.decrypt(r["password_enc"].encode()).decode(),
-            "secret": f.decrypt(r["secret_enc"].encode()).decode() if r["secret_enc"] else ""}
+            "secret": f.decrypt(r["secret_enc"].encode()).decode() if r["secret_enc"] else "", "caps": caps}
 
 
 # ---- backups / audit / settings ---------------------------------------
